@@ -155,7 +155,11 @@ func (eh *ExtendedHeader) Validate() error {
 	if len(eh.CommonwareProof) > 0 {
 		// Commonware-finalized chain: the commit carries simplex finalize signatures, bound to this
 		// header by the proof (header/commonware).
-		err = commonware.VerifyHeader(&eh.RawHeader, eh.Commit, eh.ValidatorSet, eh.CommonwareProof)
+		if commonware.IsMultimmitProof(eh.CommonwareProof) {
+			err = commonware.VerifyMultimmitHeader(&eh.RawHeader, eh.Commit, eh.ValidatorSet, eh.CommonwareProof)
+		} else {
+			err = commonware.VerifyHeader(&eh.RawHeader, eh.Commit, eh.ValidatorSet, eh.CommonwareProof)
+		}
 		if err != nil {
 			return fmt.Errorf("commonware verification error at height %d: %w", eh.Height(), err)
 		}

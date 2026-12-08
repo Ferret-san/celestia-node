@@ -42,6 +42,48 @@ func VerifyCommonwareAppHash(target, attester *ExtendedHeader) error {
 	return nil
 }
 
+// verifyMultimmit is Verify for Multimmit headers. The validator set is the committee of the
+// epoch whose L-QC certifies the header; it is fixed within an epoch:
+//   - same epoch: the untrusted L-QC must have n - f votes of the trusted committee;
+//   - another epoch: more than 1/3 of the trusted committee must be among the untrusted L-QC's
+//     voters (Tendermint's trusting rule, by count since Multimmit votes are equal), a soft
+//     failure otherwise. Validate already checked n - f votes of the untrusted committee.
+func (eh *ExtendedHeader) verifyMultimmit(untrst *ExtendedHeader) error {
+	verr := func(err error) error { return &libhead.VerifyError{Reason: err} }
+	tp, err := commonware.ParseMultimmitProof(eh.CommonwareProof)
+	if err != nil {
+		return verr(err)
+	}
+	up, err := commonware.ParseMultimmitProof(untrst.CommonwareProof)
+	if err != nil {
+		return verr(err)
+	}
+	if eh.Height()+1 == untrst.Height() && !bytes.Equal(untrst.LastHeader(), eh.Hash()) {
+		return verr(fmt.Errorf("%w: expected (%X), but got (%X)", ErrLastHeaderHashMismatch, eh.Hash(), untrst.LastHeader()))
+	}
+	voters, err := commonware.MultimmitVoters(up, eh.ValidatorSet)
+	if err != nil {
+		return verr(err)
+	}
+	if up.Epoch == tp.Epoch {
+		if !bytes.Equal(untrst.ValidatorsHash, eh.ValidatorsHash) {
+			return verr(fmt.Errorf("%w: committee changed within epoch %d", ErrValidatorHashMismatch, up.Epoch))
+		}
+		if len(voters) < commonware.MultimmitQuorum(eh.ValidatorSet.Size()) {
+			return verr(fmt.Errorf("multimmit: %d trusted voters, need %d", len(voters),
+				commonware.MultimmitQuorum(eh.ValidatorSet.Size())))
+		}
+		return nil
+	}
+	if 3*len(voters) <= eh.ValidatorSet.Size() {
+		return &libhead.VerifyError{
+			Reason:      fmt.Errorf("%w: %d of %d", commonware.ErrNotEnoughTrust, len(voters), eh.ValidatorSet.Size()),
+			SoftFailure: true,
+		}
+	}
+	return nil
+}
+
 // verifyCommonware is Verify for chains finalized by Commonware simplex (see header/commonware).
 // Validator sets are fixed within an epoch and change only through transition certificates signed
 // by the previous epoch's validators, so NextValidatorsHash (not certified) is never trusted:
@@ -60,6 +102,12 @@ func (eh *ExtendedHeader) verifyCommonware(untrst *ExtendedHeader) error {
 	}
 	if untrst.Height() <= eh.Height() {
 		return verr(fmt.Errorf("commonware: height %d is not above trusted %d", untrst.Height(), eh.Height()))
+	}
+	if mt, mu := commonware.IsMultimmitProof(eh.CommonwareProof), commonware.IsMultimmitProof(untrst.CommonwareProof); mt || mu {
+		if !mt || !mu {
+			return verr(errors.New("commonware: mixing simplex and Multimmit headers"))
+		}
+		return eh.verifyMultimmit(untrst)
 	}
 	tp, err := commonware.ParseProof(eh.CommonwareProof)
 	if err != nil {
