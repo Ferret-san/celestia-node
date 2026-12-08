@@ -151,6 +151,31 @@ func TestCommonwareForgedTransition(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestCommonwareAppHash(t *testing.T) {
+	hs := commonwareFixture(t)
+	byHeight := map[int64]*ExtendedHeader{}
+	for _, eh := range hs {
+		byHeight[int64(eh.Height())] = eh
+	}
+	n := 0
+	for _, eh := range hs {
+		k, _, ok := eh.CommonwareAppHash()
+		if !ok || byHeight[k+1] == nil {
+			continue
+		}
+		target := byHeight[k+1]
+		require.NoError(t, VerifyCommonwareAppHash(target, eh))
+		forged := clone(t, target)
+		forged.AppHash = bytes.Repeat([]byte{7}, 32)
+		require.Error(t, VerifyCommonwareAppHash(forged, eh))
+		if prev := byHeight[k]; prev != nil {
+			require.Error(t, VerifyCommonwareAppHash(prev, eh), "wrong target height")
+		}
+		n++
+	}
+	require.Positive(t, n)
+}
+
 func TestCommonwareMixedHeadersRejected(t *testing.T) {
 	hs := commonwareFixture(t)
 	plain := clone(t, hs[6])

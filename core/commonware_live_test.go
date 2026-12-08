@@ -80,6 +80,36 @@ func TestCommonwareLive(t *testing.T) {
 	t.Logf("adjacent verification 1..%d ok, crossed transitions into epochs %v", tip, epochs)
 	require.NotEmpty(t, epochs)
 
+	// App hashes: every attestation certifies the AppHash of the header after the attested height.
+	byHeight := map[int64]*header.ExtendedHeader{}
+	for _, eh := range hs {
+		byHeight[int64(eh.Height())] = eh
+	}
+	certified, parentAttested := map[int64]bool{}, 0
+	for _, eh := range hs {
+		k, _, ok := eh.CommonwareAppHash()
+		if !ok {
+			continue
+		}
+		if k == int64(eh.Height())-1 {
+			parentAttested++
+		}
+		if target := byHeight[k+1]; target != nil {
+			require.NoError(t, header.VerifyCommonwareAppHash(target, eh), "attester %d", eh.Height())
+			certified[k+1] = true
+		}
+	}
+	require.NotEmpty(t, certified)
+	t.Logf("app hashes certified for %d of %d headers (%d blocks attest their parent)",
+		len(certified), len(hs), parentAttested)
+	var appHashTamper *header.ExtendedHeader
+	for _, eh := range hs {
+		if k, _, ok := eh.CommonwareAppHash(); ok && k == int64(eh.Height())-1 {
+			appHashTamper = eh
+			break
+		}
+	}
+
 	// Skipping verification (same validators across epochs here: > 1/3 trusted power signs).
 	require.NoError(t, hs[0].Verify(hs[len(hs)-1]))
 
@@ -117,6 +147,15 @@ func TestCommonwareLive(t *testing.T) {
 		p[len(p)-1] ^= 1
 		eh.CommonwareProof = p
 	})
+	if appHashTamper != nil {
+		raw, err := appHashTamper.MarshalBinary()
+		require.NoError(t, err)
+		var eh header.ExtendedHeader
+		require.NoError(t, eh.UnmarshalBinary(raw))
+		eh.AppHash = bytes.Repeat([]byte{3}, 32)
+		require.Error(t, eh.Validate(), "app hash of a block attesting its parent")
+		t.Logf("rejected: app hash (height %d)", eh.Height())
+	}
 	tamper("height", func(eh *header.ExtendedHeader) {
 		eh.RawHeader.Height++
 		eh.Commit.Height++

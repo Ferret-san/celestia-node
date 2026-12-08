@@ -8,8 +8,9 @@
 //
 //	Proof  = version u8 (1) | height_offset i64 | epoch u64 | view u64 | parent_view u64
 //	         | header_len u32 | header
-//	header = version u8 (1) | parent [32] | height u64 | timestamp_ms u64 | view u64
+//	header = version u8 (2) | parent [32] | height u64 | timestamp_ms u64 | view u64
 //	         | proposer [32] | txs_digest [32] | body_digest [32]
+//	         | attested u64 | attestation: 0 | 1 height u64, len u32, app_hash
 //	         | data:       0 | 1 square_size u64, len u32, data_root
 //	         | transition: 0 | 1 epoch u64, height u64, block [32], len u32, app_hash,
 //	                            len u32, epoch_config, n u32, n x (key [32], sig [64])
@@ -20,6 +21,13 @@
 //
 // with ns = "_COMMONWARE_ABCI_SIMPLEX_" | chain_id | "_FINALIZE", and a certificate needs signers
 // holding more than 2/3 of the epoch's voting power.
+//
+// App hashes: simplex finalizes blocks before executing them, so a block can't commit to the state
+// after its parent when it is proposed. Instead blocks carry attestations: "executing height k gave
+// app hash X", which validators check against their own state before voting. A certified block
+// therefore certifies its attestation (see Proof.CertifiedAppHash and VerifyAppHash); the
+// Tendermint-shaped header's AppHash (state after height-1) is checked by VerifyHeader when the
+// block attests its own parent, and can be checked against a later attesting header otherwise.
 package commonware
 
 import (
@@ -36,7 +44,7 @@ import (
 
 const (
 	ProofVersion       = 1
-	LightHeaderVersion = 1
+	LightHeaderVersion = 2
 
 	namespace           = "_COMMONWARE_ABCI_SIMPLEX_"
 	finalizeSuffix      = "_FINALIZE"
@@ -65,10 +73,19 @@ type LightHeader struct {
 	Proposer    [32]byte
 	TxsDigest   [32]byte
 	BodyDigest  [32]byte
+	// Attested is the highest attested (consensus) height on the block's chain.
+	Attested    uint64
+	Attestation *Attestation
 	HasData     bool
 	SquareSize  uint64
 	DataRoot    []byte
 	Transition  *Transition
+}
+
+// Attestation is a block's claim that executing (consensus) height Height produced AppHash.
+type Attestation struct {
+	Height  uint64
+	AppHash []byte
 }
 
 // Transition is an epoch transition certificate: validators of the previous epoch sign the next
@@ -102,6 +119,17 @@ func (p *Proof) Digest() []byte {
 // AbciHeight is the ABCI (Tendermint) height of the block.
 func (p *Proof) AbciHeight() int64 {
 	return p.HeightOffset + int64(p.Header.Height)
+}
+
+// CertifiedAppHash returns the state root the block certifies, if it carries an attestation: the
+// app hash after executing ABCI height `height` (the AppHash of the header at height+1). Only
+// meaningful once the header carrying this proof has been verified.
+func (p *Proof) CertifiedAppHash() (height int64, appHash []byte, ok bool) {
+	a := p.Header.Attestation
+	if a == nil {
+		return 0, nil, false
+	}
+	return p.HeightOffset + int64(a.Height), a.AppHash, true
 }
 
 type reader struct {
@@ -218,6 +246,17 @@ func ParseLightHeader(b []byte) (*LightHeader, error) {
 		Proposer:    r.fixed32(),
 		TxsDigest:   r.fixed32(),
 		BodyDigest:  r.fixed32(),
+		Attested:    r.u64(),
+	}
+	switch r.u8() {
+	case 0:
+	case 1:
+		h.Attestation = &Attestation{Height: r.u64(), AppHash: r.bytes(64)}
+	default:
+		r.err = errors.New("commonware: bad attestation flag")
+	}
+	if a := h.Attestation; r.err == nil && a != nil && (a.Height != h.Attested || a.Height >= h.Height) {
+		r.err = errors.New("commonware: inconsistent attestation height")
 	}
 	switch r.u8() {
 	case 0:
@@ -394,6 +433,12 @@ func VerifyHeader(raw *types.Header, commit *types.Commit, vals *types.Validator
 	}
 	if !bytes.Equal(raw.DataHash, h.DataRoot) {
 		return fmt.Errorf("commonware: header data hash %X, certified data root %X", raw.DataHash, h.DataRoot)
+	}
+	// The header's AppHash is the state after height-1; it is certified when this block attests
+	// exactly that height.
+	if attHeight, appHash, ok := p.CertifiedAppHash(); ok && attHeight == raw.Height-1 &&
+		!bytes.Equal(raw.AppHash, appHash) {
+		return fmt.Errorf("commonware: header app hash %X, certified app hash %X", raw.AppHash, appHash)
 	}
 	proposer := sha256.Sum256(h.Proposer[:])
 	if !bytes.Equal(raw.ProposerAddress, proposer[:20]) {

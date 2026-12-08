@@ -12,6 +12,36 @@ import (
 	"github.com/celestiaorg/celestia-node/header/commonware"
 )
 
+// CommonwareAppHash returns the state root this header's block certifies: the app hash after
+// executing `height` (see commonware.Proof.CertifiedAppHash). Only meaningful for a verified header.
+func (eh *ExtendedHeader) CommonwareAppHash() (height int64, appHash []byte, ok bool) {
+	if len(eh.CommonwareProof) == 0 {
+		return 0, nil, false
+	}
+	p, err := commonware.ParseProof(eh.CommonwareProof)
+	if err != nil {
+		return 0, nil, false
+	}
+	return p.CertifiedAppHash()
+}
+
+// VerifyCommonwareAppHash checks `target`'s AppHash (the state after target.Height()-1) against the
+// attestation of a verified header `attester` that certifies that height.
+func VerifyCommonwareAppHash(target, attester *ExtendedHeader) error {
+	height, appHash, ok := attester.CommonwareAppHash()
+	if !ok {
+		return fmt.Errorf("commonware: header %d carries no attestation", attester.Height())
+	}
+	if height != int64(target.Height())-1 {
+		return fmt.Errorf("commonware: header %d attests height %d, not %d", attester.Height(), height,
+			int64(target.Height())-1)
+	}
+	if !bytes.Equal(target.AppHash, appHash) {
+		return fmt.Errorf("commonware: header %d app hash %X, certified %X", target.Height(), target.AppHash, appHash)
+	}
+	return nil
+}
+
 // verifyCommonware is Verify for chains finalized by Commonware simplex (see header/commonware).
 // Validator sets are fixed within an epoch and change only through transition certificates signed
 // by the previous epoch's validators, so NextValidatorsHash (not certified) is never trusted:
