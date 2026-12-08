@@ -12,6 +12,7 @@ var (
 	corePortFlag       = "core.port"
 	coreTLS            = "core.tls"
 	coreXTokenPathFlag = "core.xtoken.path" //nolint:gosec
+	coreCommonwareFlag = "core.commonware"
 )
 
 // Flags gives a set of hardcoded Core flags.
@@ -45,6 +46,13 @@ func Flags() *flag.FlagSet {
 			"NOTE: the path is parsed only if core.tls enabled. "+
 			"If left empty, the client will not include the X-Token in its requests.",
 	)
+	flags.String(
+		coreCommonwareFlag,
+		"",
+		"For chains finalized by Commonware simplex consensus (commonware-abci) instead of Tendermint: "+
+			"host:port of the consensus node's Commonware LightAPI (abci-simplex --grpc address). "+
+			"Headers then carry Commonware finality proofs.",
+	)
 	return flags
 }
 
@@ -53,6 +61,9 @@ func ParseFlags(
 	cmd *cobra.Command,
 	cfg *Config,
 ) error {
+	if f := cmd.Flag(coreCommonwareFlag); f != nil && f.Changed {
+		cfg.CommonwareEndpoint = f.Value.String()
+	}
 	coreIP := cmd.Flag(coreIPFlag).Value.String()
 	if coreIP == "" {
 		if cmd.Flag(corePortFlag).Changed {

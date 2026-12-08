@@ -39,6 +39,7 @@ func ConstructModule(tp node.Type, cfg *Config, options ...fx.Option) fx.Option 
 	case node.Bridge:
 		return fx.Module("core",
 			baseComponents,
+			commonwareComponents(cfg),
 			fx.Provide(core.NewBlockFetcher),
 			fx.Provide(newCoreFetcher),
 			fx.Provide(func(

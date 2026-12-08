@@ -13,6 +13,8 @@ import (
 	"github.com/celestiaorg/celestia-app/v11/pkg/appconsts"
 	"github.com/celestiaorg/celestia-app/v11/pkg/da"
 	libhead "github.com/celestiaorg/go-header"
+
+	"github.com/celestiaorg/celestia-node/header/commonware"
 	"github.com/celestiaorg/rsmt2d"
 )
 
@@ -37,6 +39,10 @@ type ExtendedHeader struct {
 	Commit       *core.Commit               `json:"commit"`
 	ValidatorSet *core.ValidatorSet         `json:"validator_set"`
 	DAH          *da.DataAvailabilityHeader `json:"dah"`
+	// CommonwareProof is set for chains finalized by Commonware simplex consensus
+	// (commonware-abci) instead of Tendermint: Commit then carries the finalization certificate's
+	// signatures, which are verified with this proof (see header/commonware).
+	CommonwareProof []byte `json:"commonware_proof,omitempty"`
 }
 
 // MakeExtendedHeader assembles new ExtendedHeader.
@@ -146,13 +152,22 @@ func (eh *ExtendedHeader) Validate() error {
 	if eh.Commit.Height != eh.RawHeader.Height {
 		return fmt.Errorf("header and commit height mismatch: %d vs %d", eh.RawHeader.Height, eh.Commit.Height)
 	}
-	if hhash, chash := eh.RawHeader.Hash(), eh.Commit.BlockID.Hash; !bytes.Equal(hhash, chash) {
-		return fmt.Errorf("commit signs block %X, header is block %X", chash, hhash)
-	}
+	if len(eh.CommonwareProof) > 0 {
+		// Commonware-finalized chain: the commit carries simplex finalize signatures, bound to this
+		// header by the proof (header/commonware).
+		err = commonware.VerifyHeader(&eh.RawHeader, eh.Commit, eh.ValidatorSet, eh.CommonwareProof)
+		if err != nil {
+			return fmt.Errorf("commonware verification error at height %d: %w", eh.Height(), err)
+		}
+	} else {
+		if hhash, chash := eh.RawHeader.Hash(), eh.Commit.BlockID.Hash; !bytes.Equal(hhash, chash) {
+			return fmt.Errorf("commit signs block %X, header is block %X", chash, hhash)
+		}
 
-	err = eh.ValidatorSet.VerifyCommitLight(eh.ChainID(), eh.Commit.BlockID, int64(eh.Height()), eh.Commit)
-	if err != nil {
-		return fmt.Errorf("VerifyCommitLight error at height %d: %w", eh.Height(), err)
+		err = eh.ValidatorSet.VerifyCommitLight(eh.ChainID(), eh.Commit.BlockID, int64(eh.Height()), eh.Commit)
+		if err != nil {
+			return fmt.Errorf("VerifyCommitLight error at height %d: %w", eh.Height(), err)
+		}
 	}
 
 	err = eh.DAH.ValidateBasic()
@@ -170,6 +185,9 @@ var (
 
 // Verify validates given untrusted Header against trusted ExtendedHeader.
 func (eh *ExtendedHeader) Verify(untrst *ExtendedHeader) error {
+	if len(eh.CommonwareProof) > 0 || len(untrst.CommonwareProof) > 0 {
+		return eh.verifyCommonware(untrst)
+	}
 	isAdjacent := eh.Height()+1 == untrst.Height()
 	if isAdjacent {
 		// Optimized verification for adjacent headers

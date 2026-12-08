@@ -17,6 +17,11 @@ var MetricsEnabled bool
 // Config combines all configuration fields for managing the relationship with a Core node.
 type Config struct {
 	EndpointConfig
+	// CommonwareEndpoint (host:port) is set for chains finalized by Commonware simplex consensus
+	// (commonware-abci) instead of Tendermint: the consensus node's LightAPI, which serves the
+	// proofs light clients verify headers with (header/commonware). abci-simplex serves it on its
+	// --grpc address.
+	CommonwareEndpoint string
 	// AdditionalCoreEndpoints lists extra Celestia-Core endpoints beyond the primary one.
 	// They serve two purposes: load-balancing transaction submission (see nodebuilder/state),
 	// and acting as additional block sources fanned into a MultiSource so the bridge ingests

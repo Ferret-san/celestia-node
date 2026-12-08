@@ -1,9 +1,12 @@
 package header
 
 import (
+	"bytes"
+
 	core "github.com/cometbft/cometbft/types"
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"golang.org/x/crypto/blake2b"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/celestiaorg/celestia-app/v11/pkg/da"
 
@@ -28,7 +31,44 @@ func MarshalExtendedHeader(in *ExtendedHeader) (_ []byte, err error) {
 		return nil, err
 	}
 
-	return out.Marshal()
+	b, err := out.Marshal()
+	if err != nil {
+		return nil, err
+	}
+	if len(in.CommonwareProof) > 0 {
+		// Field 5 (bytes commonware_proof), appended instead of regenerating header_pb: decoders
+		// without it skip the field.
+		b = protowire.AppendTag(b, commonwareProofField, protowire.BytesType)
+		b = protowire.AppendBytes(b, in.CommonwareProof)
+	}
+	return b, nil
+}
+
+// commonwareProofField is ExtendedHeader's `bytes commonware_proof = 5`.
+const commonwareProofField = 5
+
+// commonwareProof returns field 5 of an encoded ExtendedHeader, if present.
+func commonwareProof(data []byte) ([]byte, error) {
+	for len(data) > 0 {
+		num, typ, n := protowire.ConsumeTag(data)
+		if n < 0 {
+			return nil, protowire.ParseError(n)
+		}
+		data = data[n:]
+		if num == commonwareProofField && typ == protowire.BytesType {
+			v, n := protowire.ConsumeBytes(data)
+			if n < 0 {
+				return nil, protowire.ParseError(n)
+			}
+			return bytes.Clone(v), nil
+		}
+		n = protowire.ConsumeFieldValue(num, typ, data)
+		if n < 0 {
+			return nil, protowire.ParseError(n)
+		}
+		data = data[n:]
+	}
+	return nil, nil
 }
 
 // UnmarshalExtendedHeader deserializes given data into a new ExtendedHeader using protobuf.
@@ -57,6 +97,11 @@ func UnmarshalExtendedHeader(data []byte) (*ExtendedHeader, error) {
 	}
 
 	out.DAH, err = da.DataAvailabilityHeaderFromProto(in.Dah)
+	if err != nil {
+		return nil, err
+	}
+
+	out.CommonwareProof, err = commonwareProof(data)
 	if err != nil {
 		return nil, err
 	}
