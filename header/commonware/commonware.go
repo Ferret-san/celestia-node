@@ -8,6 +8,14 @@
 //
 //	Proof  = version u8 (1) | height_offset i64 | epoch u64 | view u64 | parent_view u64
 //	         | header_len u32 | header
+//	       | version u8 (3) | height_offset i64 | epoch u64 | view u64 | parent_view u64
+//	         | n u32 | n x (len u32, header)    certified block first, the header's block last
+//
+// Version 3 (2 is Multimmit's proof kind) proves a block that simplex finalized through a
+// descendant's certificate (its own finalize votes never reached a quorum, so no certificate for
+// it exists): each header's parent digest is the sha256 of the next, so the certificate finalizes
+// the whole chain.
+//
 //	header = version u8 (2) | parent [32] | height u64 | timestamp_ms u64 | view u64
 //	         | proposer [32] | txs_digest [32] | body_digest [32]
 //	         | attested u64 | attestation: 0 | 1 height u64, len u32, app_hash
@@ -44,6 +52,8 @@ import (
 
 const (
 	ProofVersion       = 1
+	ProofVersionChain  = 3
+	maxChain           = 256
 	LightHeaderVersion = 2
 
 	namespace           = "_COMMONWARE_ABCI_SIMPLEX_"
@@ -59,9 +69,14 @@ type Proof struct {
 	Epoch        uint64
 	View         uint64
 	ParentView   uint64
-	Header       LightHeader
-	// HeaderBytes is the encoded light header; its sha256 is the certified block digest.
+	// Header is the light header of the block the Tendermint-shaped header describes.
+	Header LightHeader
+	// HeaderBytes is its encoding; its sha256 is the block digest (the commit's BlockID).
 	HeaderBytes []byte
+	// Certified is the light header the certificate signs: Header itself (version 1) or a
+	// descendant in the same epoch (version 2), linked to it by parent digests.
+	Certified      LightHeader
+	CertifiedBytes []byte
 }
 
 // LightHeader is the part of a simplex block that light clients need.
@@ -110,9 +125,15 @@ type KeySig struct {
 	Sig [64]byte
 }
 
-// Digest is the certified block digest.
+// Digest is the digest of the header's block.
 func (p *Proof) Digest() []byte {
 	d := sha256.Sum256(p.HeaderBytes)
+	return d[:]
+}
+
+// CertifiedDigest is the digest the finalization certificate signs.
+func (p *Proof) CertifiedDigest() []byte {
+	d := sha256.Sum256(p.CertifiedBytes)
 	return d[:]
 }
 
@@ -211,8 +232,9 @@ func (r *reader) done() error {
 // ParseProof decodes a proof.
 func ParseProof(b []byte) (*Proof, error) {
 	r := &reader{b: b}
-	if v := r.u8(); r.err == nil && v != ProofVersion {
-		return nil, fmt.Errorf("commonware: unsupported proof version %d", v)
+	version := r.u8()
+	if r.err == nil && version != ProofVersion && version != ProofVersionChain {
+		return nil, fmt.Errorf("commonware: unsupported proof version %d", version)
 	}
 	p := &Proof{
 		HeightOffset: int64(r.u64()),
@@ -220,15 +242,38 @@ func ParseProof(b []byte) (*Proof, error) {
 		View:         r.u64(),
 		ParentView:   r.u64(),
 	}
-	p.HeaderBytes = r.bytes(1 << 24)
+	n := uint32(1)
+	if version == ProofVersionChain {
+		n = r.u32()
+		if r.err == nil && (n < 2 || n > maxChain+1) {
+			return nil, fmt.Errorf("commonware: bad header chain length %d", n)
+		}
+	}
+	raw := make([][]byte, 0, n)
+	for i := uint32(0); i < n && r.err == nil; i++ {
+		raw = append(raw, r.bytes(1<<24))
+	}
 	if err := r.done(); err != nil {
 		return nil, err
 	}
-	h, err := ParseLightHeader(p.HeaderBytes)
-	if err != nil {
-		return nil, err
+	var prev *LightHeader
+	for i, hb := range raw {
+		h, err := ParseLightHeader(hb)
+		if err != nil {
+			return nil, err
+		}
+		if prev != nil {
+			d := sha256.Sum256(hb)
+			if prev.Parent != d || prev.Height != h.Height+1 {
+				return nil, fmt.Errorf("commonware: header chain broken at %d", i)
+			}
+		}
+		prev = h
 	}
-	p.Header = *h
+	p.CertifiedBytes, p.HeaderBytes = raw[0], raw[len(raw)-1]
+	c, _ := ParseLightHeader(p.CertifiedBytes)
+	h, _ := ParseLightHeader(p.HeaderBytes)
+	p.Certified, p.Header = *c, *h
 	return p, nil
 }
 
@@ -372,7 +417,7 @@ func TransitionPayload(chainID string, t *Transition) []byte {
 // returns the power of the distinct members of `vals` with valid signatures. Signatures from keys
 // outside `vals` are ignored; an invalid signature from a member is an error.
 func SignedPower(chainID string, p *Proof, commit *types.Commit, vals *types.ValidatorSet) (int64, error) {
-	payload := FinalizePayload(chainID, p.Epoch, p.View, p.ParentView, p.Digest())
+	payload := FinalizePayload(chainID, p.Epoch, p.View, p.ParentView, p.CertifiedDigest())
 	seen := make(map[string]bool)
 	var power int64
 	for i, cs := range commit.Signatures {
@@ -417,8 +462,8 @@ func VerifyHeader(raw *types.Header, commit *types.Commit, vals *types.Validator
 		return fmt.Errorf("commonware: height mismatch: header %d, commit %d, proof %d",
 			raw.Height, commit.Height, p.AbciHeight())
 	}
-	if h.View != p.View {
-		return fmt.Errorf("commonware: block view %d, certificate view %d", h.View, p.View)
+	if p.Certified.View != p.View {
+		return fmt.Errorf("commonware: certified block view %d, certificate view %d", p.Certified.View, p.View)
 	}
 	// The first block's parent is simplex's genesis block, which has no header (Tendermint's first
 	// header has no LastBlockID either); every later header must link to the certified parent.
